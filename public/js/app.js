@@ -47,8 +47,9 @@ const App = {
     return null;
   },
 
-  init() {
+  async init() {
     this.loadData();
+    await this.restoreSession();
     this.seedJobs();
     this.bindGlobalEvents();
     this.checkPaymentReturn();
@@ -415,30 +416,38 @@ const App = {
       <div class="footer">2026 SwissSideJob. Alle Rechte vorbehalten.</div>`;
   },
 
-  applyToJob(id) {
+  async applyToJob(id) {
     if (!this.currentUser) {
       this.toast('Bitte melde dich zuerst an.', 'error');
       location.hash = '#login';
-      return;
-    }
-    const job = this.jobs.find(j => j.id === id);
-    if (!job) return;
-    if (job.postedBy === this.currentUser.name) {
-      this.toast('Du kannst dich nicht auf deinen eigenen Job bewerben.', 'error');
       return;
     }
 
     const message = prompt('Kurze Nachricht an den Anbieter:');
     if (message === null) return;
 
-    if (!job.applicants) job.applicants = [];
-    job.applicants.push({ name: this.currentUser.name, message: message || 'Ich habe Interesse!' });
-    this.saveData();
-    this.toast('Bewerbung gesendet!', 'success');
-    this.router();
+    try {
+      await this.api(`/api/jobs/${id}/apply`, {
+        method: 'POST',
+        body: JSON.stringify({ message: message || 'Ich habe Interesse!' })
+      });
+
+      // Lokale Daten aktualisieren
+      const job = this.jobs.find(j => j.id === id);
+      if (job) {
+        if (!job.applicants) job.applicants = [];
+        job.applicants.push({ name: this.currentUser.name, message: message || 'Ich habe Interesse!' });
+        this.saveData();
+      }
+
+      this.toast('Bewerbung gesendet!', 'success');
+      this.router();
+    } catch (err) {
+      this.toast(err.message, 'error');
+    }
   },
 
-  acceptApplicant(jobId, name) {
+  async acceptApplicant(jobId, name) {
     const job = this.jobs.find(j => j.id === jobId);
     if (!job) return;
     const feeRate = job.priceType === 'stunde' ? 0.2 : 0.1;
@@ -446,12 +455,22 @@ const App = {
     const fee = (job.price * feeRate).toFixed(2);
     const confirmed = confirm(`${name} annehmen?\n\nVermittlungsgebühr: ${fee} CHF (${feePercent}% von ${job.price} CHF)\nDie Gebühr wird nach Abschluss des Jobs fällig.`);
     if (!confirmed) return;
-    job.status = 'vergeben';
-    job.acceptedApplicant = name;
-    job.fee = parseFloat(fee);
-    this.saveData();
-    this.toast(`${name} wurde angenommen! Vermittlungsgebühr: ${fee} CHF`, 'success');
-    this.router();
+
+    try {
+      await this.api(`/api/jobs/${jobId}/accept`, {
+        method: 'POST',
+        body: JSON.stringify({ applicantName: name })
+      });
+
+      job.status = 'vergeben';
+      job.acceptedApplicant = name;
+      job.fee = parseFloat(fee);
+      this.saveData();
+      this.toast(`${name} wurde angenommen! Vermittlungsgebühr: ${fee} CHF`, 'success');
+      this.router();
+    } catch (err) {
+      this.toast(err.message, 'error');
+    }
   },
 
   // --- New Job ---
@@ -614,7 +633,7 @@ const App = {
     }
   },
 
-  finalizeJob(plan) {
+  async finalizeJob(plan) {
     const jobData = JSON.parse(localStorage.getItem('sj_pending_job') || 'null');
     if (!jobData) {
       this.toast('Keine Job-Daten gefunden.', 'error');
@@ -622,27 +641,43 @@ const App = {
       return;
     }
 
-    const durations = { basic: 14, standard: 30, premium: 60 };
-    const job = {
-      id: this.nextId++,
-      ...jobData,
-      postedBy: this.currentUser.name,
-      date: new Date().toISOString().slice(0, 10),
-      status: 'offen',
-      applicants: [],
-      plan: plan,
-      daysActive: durations[plan] || 14,
-      highlighted: plan === 'standard' || plan === 'premium',
-      topPlacement: plan === 'premium',
-    };
+    try {
+      const job = await this.api('/api/jobs', {
+        method: 'POST',
+        body: JSON.stringify({ ...jobData, plan })
+      });
 
-    this.jobs.unshift(job);
-    this.saveData();
-    localStorage.removeItem('sj_pending_job');
-    localStorage.removeItem('sj_payment_session');
-    localStorage.removeItem('sj_payment_plan');
-    this.toast('Inserat erfolgreich veröffentlicht!', 'success');
-    location.hash = '#jobs';
+      this.jobs.unshift(job);
+      this.saveData();
+      localStorage.removeItem('sj_pending_job');
+      localStorage.removeItem('sj_payment_session');
+      localStorage.removeItem('sj_payment_plan');
+      this.toast('Inserat erfolgreich veröffentlicht!', 'success');
+      location.hash = '#jobs';
+    } catch (err) {
+      // Fallback: lokal speichern
+      const durations = { basic: 14, standard: 30, premium: 60 };
+      const job = {
+        id: this.nextId++,
+        ...jobData,
+        postedBy: this.currentUser.name,
+        date: new Date().toISOString().slice(0, 10),
+        status: 'offen',
+        applicants: [],
+        plan: plan,
+        daysActive: durations[plan] || 14,
+        highlighted: plan === 'standard' || plan === 'premium',
+        topPlacement: plan === 'premium',
+      };
+
+      this.jobs.unshift(job);
+      this.saveData();
+      localStorage.removeItem('sj_pending_job');
+      localStorage.removeItem('sj_payment_session');
+      localStorage.removeItem('sj_payment_plan');
+      this.toast('Inserat erfolgreich veröffentlicht!', 'success');
+      location.hash = '#jobs';
+    }
   },
 
   // Handle payment success return from Stripe
@@ -937,6 +972,25 @@ const App = {
       </a>`;
   },
 
+  // --- API Helper ---
+  token: null,
+
+  getAuthHeader() {
+    return this.token ? { 'Authorization': `Bearer ${this.token}` } : {};
+  },
+
+  async api(url, options = {}) {
+    const headers = { 'Content-Type': 'application/json', ...this.getAuthHeader(), ...options.headers };
+    try {
+      const res = await fetch(url, { ...options, headers });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || 'Fehler aufgetreten');
+      return data;
+    } catch (err) {
+      throw err;
+    }
+  },
+
   // --- Auth ---
   renderLogin(el) {
     el.innerHTML = `
@@ -945,14 +999,14 @@ const App = {
         <p style="color:var(--gray-500);margin-bottom:24px">Willkommen zurück bei SwissSideJob</p>
         <form onsubmit="App.login(event)">
           <div class="form-group">
-            <label>Name</label>
-            <input type="text" id="loginName" required placeholder="Dein Name">
+            <label>E-Mail</label>
+            <input type="email" id="loginEmail" required placeholder="name@beispiel.ch">
           </div>
           <div class="form-group">
             <label>Passwort</label>
             <input type="password" id="loginPass" required placeholder="Dein Passwort">
           </div>
-          <button type="submit" class="btn btn-primary" style="width:100%">Anmelden</button>
+          <button type="submit" class="btn btn-primary" style="width:100%" id="loginBtn">Anmelden</button>
           <p style="text-align:center;margin-top:16px;font-size:.9rem;color:var(--gray-500)">
             Noch kein Konto? <a href="#register" style="color:var(--primary);font-weight:600">Registrieren</a>
           </p>
@@ -978,7 +1032,7 @@ const App = {
             <label>Passwort</label>
             <input type="password" id="regPass" required minlength="4" placeholder="Mindestens 4 Zeichen">
           </div>
-          <button type="submit" class="btn btn-primary" style="width:100%">Konto erstellen</button>
+          <button type="submit" class="btn btn-primary" style="width:100%" id="regBtn">Konto erstellen</button>
           <p style="text-align:center;margin-top:16px;font-size:.9rem;color:var(--gray-500)">
             Bereits ein Konto? <a href="#login" style="color:var(--primary);font-weight:600">Anmelden</a>
           </p>
@@ -986,45 +1040,90 @@ const App = {
       </div>`;
   },
 
-  login(e) {
+  async login(e) {
     e.preventDefault();
-    const name = document.getElementById('loginName').value.trim();
-    const pass = document.getElementById('loginPass').value;
-    const users = JSON.parse(localStorage.getItem('sj_users') || '[]');
-    const user = users.find(u => u.name === name && u.pass === pass);
-    if (!user) {
-      this.toast('Name oder Passwort falsch.', 'error');
-      return;
+    const btn = document.getElementById('loginBtn');
+    btn.disabled = true;
+    btn.textContent = 'Wird angemeldet...';
+
+    try {
+      const data = await this.api('/api/auth/login', {
+        method: 'POST',
+        body: JSON.stringify({
+          email: document.getElementById('loginEmail').value.trim(),
+          password: document.getElementById('loginPass').value,
+        })
+      });
+
+      this.token = data.token;
+      this.currentUser = data.user;
+      localStorage.setItem('sj_token', data.token);
+      this.saveData();
+      this.toast(`Willkommen, ${data.user.name}!`, 'success');
+      location.hash = '#jobs';
+    } catch (err) {
+      this.toast(err.message, 'error');
+      btn.disabled = false;
+      btn.textContent = 'Anmelden';
     }
-    this.currentUser = { name: user.name, email: user.email };
-    this.saveData();
-    this.toast(`Willkommen, ${user.name}!`, 'success');
-    location.hash = '#jobs';
   },
 
-  register(e) {
+  async register(e) {
     e.preventDefault();
-    const name = document.getElementById('regName').value.trim();
-    const email = document.getElementById('regEmail').value.trim();
-    const pass = document.getElementById('regPass').value;
-    const users = JSON.parse(localStorage.getItem('sj_users') || '[]');
-    if (users.some(u => u.name === name)) {
-      this.toast('Dieser Name ist bereits vergeben.', 'error');
-      return;
+    const btn = document.getElementById('regBtn');
+    btn.disabled = true;
+    btn.textContent = 'Wird erstellt...';
+
+    try {
+      const data = await this.api('/api/auth/register', {
+        method: 'POST',
+        body: JSON.stringify({
+          name: document.getElementById('regName').value.trim(),
+          email: document.getElementById('regEmail').value.trim(),
+          password: document.getElementById('regPass').value,
+        })
+      });
+
+      this.token = data.token;
+      this.currentUser = data.user;
+      localStorage.setItem('sj_token', data.token);
+      this.saveData();
+      this.toast('Konto erstellt! Willkommen!', 'success');
+      location.hash = '#jobs';
+    } catch (err) {
+      this.toast(err.message, 'error');
+      btn.disabled = false;
+      btn.textContent = 'Konto erstellen';
     }
-    users.push({ name, email, pass });
-    localStorage.setItem('sj_users', JSON.stringify(users));
-    this.currentUser = { name, email };
-    this.saveData();
-    this.toast('Konto erstellt! Willkommen!', 'success');
-    location.hash = '#jobs';
   },
 
   logout() {
     this.currentUser = null;
+    this.token = null;
+    localStorage.removeItem('sj_token');
     this.saveData();
     this.toast('Abgemeldet.', 'success');
     location.hash = '#home';
+  },
+
+  // Beim Start Token wiederherstellen
+  async restoreSession() {
+    const token = localStorage.getItem('sj_token');
+    if (!token) return;
+
+    try {
+      const user = await this.api('/api/auth/me', {
+        headers: { 'Authorization': `Bearer ${token}` }
+      });
+      this.token = token;
+      this.currentUser = user;
+      this.saveData();
+    } catch (err) {
+      // Token abgelaufen → entfernen
+      localStorage.removeItem('sj_token');
+      this.currentUser = null;
+      this.saveData();
+    }
   },
 
   // --- Utilities ---
